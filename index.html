@@ -157,7 +157,7 @@ kbd{font-family:var(--mono);background:#EDEEEA;border-radius:4px;padding:1px 5px
     <div class="h-row">
       <h1>Import Formatter</h1>
     </div>
-    <span class="h-sub">Formats <b>Buildxact exports</b> for import into the JACK App. Supports Costings / Estimate, Contractors, and Suppliers. <span style="opacity:.7">(build 89)</span></span>
+    <span class="h-sub">Formats <b>Buildxact exports</b> for import into the JACK App. Supports Costings / Estimate, Contractors, and Suppliers. <span style="opacity:.7">(build 90)</span></span>
   </div>
 </header>
 
@@ -865,7 +865,10 @@ function applyRule(rule,val,ctx){
     case "workdays": {
       if(v==="") { issues.push({level:"review",msg:"Duration is blank - JACK needs working days"}); break; }
       const n=parseFloat(String(v).replace(/[^\d.]/g,""));
-      if(isNaN(n)||n<=0){ issues.push({level:"error",msg:'"'+v+'" is not a valid number of working days'}); break; }
+      if(isNaN(n)){ issues.push({level:"error",msg:'"'+v+'" is not a valid number of working days'}); break; }
+      if(n===0){ /* milestone / signoff / 0-day marker - keep it, flag for review not a blocker */
+        issues.push({level:"review",msg:"0-day task (milestone) - set a duration if JACK needs one"}); v="0"; break; }
+      if(n<0){ issues.push({level:"error",msg:'"'+v+'" is not a valid number of working days'}); break; }
       const out=Number.isInteger(n)?String(n):String(Math.round(n));
       if(out!==v){ issues.push({level:"fixed",msg:"duration cleaned to whole working days"}); }
       v=out;
@@ -1292,30 +1295,32 @@ function splitCSV(line){
   out.push(cur); return out;
 }
 async function readScheduleFromPDF(arrayBuffer){
-  /* Read a text-based schedule PDF (e.g. a Gantt export with a Title/Start/Workdays table
-     on the left). Groups words into rows by their y-position, keeps the left-hand table
-     (drops the calendar grid on the right), and splits each row into Item_Name / Start_Date
-     / Duration by locating the date token. Returns TSV text, or null if nothing usable. */
+  /* Read a text-based schedule PDF into the JACK schedule columns. Handles two common layouts:
+     (a) a simple Title / Start / Workdays table, and
+     (b) an MS-Project style table: ID | Task Mode | Task Name | Duration | Start | Finish | Predecessors,
+         with dates like "Fri 12/06/26" and durations like "2 days".
+     Groups words into rows by y-position, keeps the left-hand table (drops the calendar grid),
+     and splits each row using the Duration token ("N day(s)") and the first date it finds.
+     Section header rows (a name with a long duration that starts a group) become the Phase. */
   if(!window.pdfjsLib) throw new Error("PDF reader not loaded");
   const pdf=await pdfjsLib.getDocument({data:arrayBuffer}).promise;
-  const MONTHS="jan feb mar apr may jun jul aug sep oct nov dec";
+  const MONTHS="jan feb mar apr may jun jul aug sep oct nov dec".split(" ");
   const allRows=[];
   for(let p=1;p<=pdf.numPages;p++){
     const page=await pdf.getPage(p);
     const content=await page.getTextContent();
     const vw=page.getViewport({scale:1});
-    /* find the calendar-grid start: the "Title/Start/Workdays" header tells us the table's
-       right edge. Default: keep words in the left ~30% if we can't find it. */
-    let gridX=vw.width*0.32;
     const items=content.items.map(it=>({str:it.str,x:it.transform[4],y:Math.round(it.transform[5])}));
-    /* locate "Workdays" (or "Duration") header to set the right edge of the useful table */
-    const wd=items.find(it=>/^(workdays|duration|days)$/i.test(it.str.trim()));
-    if(wd) gridX=wd.x+120;
-    /* group into rows by y (within 4px) */
+    /* right edge of the useful table = just past the Finish/Start/Workdays/Predecessors header,
+       so we keep the whole task table but drop the calendar grid on the right. */
+    let gridX=vw.width*0.42;
+    const edge=items.find(it=>/^(finish|predecessors)$/i.test(it.str.trim()));
+    if(edge) gridX=edge.x+90;
+    else { const wd=items.find(it=>/^(workdays|duration)$/i.test(it.str.trim())); if(wd) gridX=wd.x+220; }
     const byRow={};
     items.forEach(it=>{
       if(!it.str.trim()) return;
-      if(it.x>gridX) return; /* drop calendar grid / bar labels on the right */
+      if(it.x>gridX) return;
       const key=Math.round(it.y/4)*4;
       (byRow[key]=byRow[key]||[]).push(it);
     });
@@ -1324,22 +1329,38 @@ async function readScheduleFromPDF(arrayBuffer){
       if(line) allRows.push(line);
     });
   }
-  /* now parse each line: [Title...] [Month D, YYYY] [N day(s)] */
-  const dateRe=new RegExp("\\b("+MONTHS.split(" ").join("|")+")[a-z]*\\.?\\s+\\d{1,2},?\\s+\\d{2,4}\\b","i");
-  const durRe=/\b(\d+(?:\.\d+)?)\s*(day|days|wk|week|weeks)\b/i;
+  /* date: either "Jul 6, 2026" or "12/06/26" / "12/06/2026", optionally prefixed by a day name */
+  const monthsAlt=MONTHS.join("|");
+  const writtenRe=new RegExp("\\b("+monthsAlt+")[a-z]*\\.?\\s+\\d{1,2},?\\s+\\d{2,4}\\b","i");
+  const numDateRe=/\b(?:mon|tue|wed|thu|fri|sat|sun)?\.?\s*(\d{1,2}\/\d{1,2}\/\d{2,4})\b/i;
+  const durRe=/\b(\d+(?:\.\d+)?)\s*(day|days|wk|week|weeks|mon|mons|month|months)\b/i;
   const out=[["Item_Name","Phase","Start_Date","Duration","Start_Time","End_Time"]];
-  let started=false;
+  let lastPhase="";
   allRows.forEach(line=>{
-    /* skip until we pass the header row */
-    if(/\btitle\b/i.test(line) && /\bstart\b/i.test(line)){ started=true; return; }
-    const dm=line.match(dateRe);
-    if(!dm){ return; } /* only rows with a real date are tasks */
-    const title=line.slice(0,dm.index).trim().replace(/[\u2026]+$/,"").trim(); /* strip trailing ellipsis */
-    let rest=line.slice(dm.index+dm[0].length).trim();
-    let dur="";
-    const durm=rest.match(durRe);
-    if(durm){ let n=parseFloat(durm[1]); if(/wk|week/i.test(durm[2])) n=n*5; dur=String(Math.round(n)); }
-    if(title) out.push([title, "", dm[0], dur, "", ""]);
+    /* skip header / footer / legend lines */
+    if(/task\s*name/i.test(line) && /duration|start/i.test(line)) return;
+    if(/^page\b|^project:|^date:/i.test(line)) return;
+    const durm=line.match(durRe);
+    if(!durm) return;                 /* every real task row has a duration */
+    let n=parseFloat(durm[1]);
+    if(/wk|week/i.test(durm[2])) n*=5;
+    if(/mon|month/i.test(durm[2])) n*=20;
+    const dur=String(Math.round(n));
+    /* the task name is everything before the duration, minus a leading ID and Task-Mode glyphs */
+    let name=line.slice(0,durm.index).replace(/^\s*\d+\s+/,"").replace(/[^\x20-\x7E]+/g," ").replace(/\s+/g," ").trim();
+    name=name.replace(/[\u2026]+$/,"").trim();
+    /* the start date = the first date token after the duration (Start comes before Finish) */
+    const after=line.slice(durm.index+durm[0].length);
+    let dateStr="";
+    const wm=after.match(writtenRe); const nm=after.match(numDateRe);
+    if(wm && (!nm || wm.index<=nm.index)) dateStr=wm[0];
+    else if(nm) dateStr=nm[1];
+    if(!name) return;
+    /* a section header (e.g. "Construction 127 days") with a long duration and no date on its own
+       row acts as the Phase for the tasks under it */
+    const isHeader = (!dateStr && n>=20) || /^(construction|preconstruction|site construction|long lead items|demolition works?)\b/i.test(name);
+    if(isHeader && n>=20){ lastPhase=name; return; }
+    out.push([name, lastPhase, dateStr, dur, "", ""]);
   });
   return out.length>1 ? out.map(r=>r.join("\t")).join("\n") : null;
 }
